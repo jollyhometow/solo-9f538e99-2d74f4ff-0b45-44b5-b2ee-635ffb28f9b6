@@ -14,7 +14,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import engine
-from .data import X, Y
+from .batches import BatchStore
+from .data import TARGET_NAMES, X, Y
 from .engine import Params
 from .scratch import ScratchDisk, ScratchIOError
 
@@ -29,6 +30,7 @@ class RunConfig:
     recompute_budget: int
     fail_next_write: bool = False
     fail_next_read: bool = False
+    prediction_targets: list[str] | None = None
 
 
 class TrainingManager:
@@ -41,6 +43,7 @@ class TrainingManager:
         self.running = False          # 线程是否在执行（含暂停等待）
         self.paused = False           # 用户请求暂停
         self._stop_requested = False
+        self._halt = False            # 换版被拒后中止整个训练线程
         self.phase = "idle"           # idle / pass_a / pass_b / pass_c
         self.progress = ""
         self.mb_index = -1
@@ -54,6 +57,8 @@ class TrainingManager:
         self._faults_pending: dict = {}
         self.started_at: float | None = None
         self.finished_at: float | None = None
+        # 批次/版本状态：批次钉在开批时的模型版本上，与后续提交态隔离
+        self.batches = BatchStore()
 
     # ------------------------------------------------------------ 推理
     def infer(self, x_rows: np.ndarray) -> np.ndarray:
@@ -89,6 +94,10 @@ class TrainingManager:
         with self._lock:
             return self._stop_requested
 
+    def _halted(self) -> bool:
+        with self._lock:
+            return self._halt
+
     # -------------------------------------------------------- 故障注入
     def arm_fault(self, fail_write: bool, fail_read: bool) -> None:
         with self._lock:
@@ -109,6 +118,7 @@ class TrainingManager:
             self.running = True
             self.paused = False
             self._stop_requested = False
+            self._halt = False
             self.last_error = None
             self.last_failed_usage = None
             self.started_at = time.time()
@@ -123,14 +133,16 @@ class TrainingManager:
                 if self._check_stop():
                     break
                 self._run_one_step(cfg)
-                if self._check_stop():
+                if self._check_stop() or self._halted():
                     break
         finally:
             with self._lock:
                 self.running = False
                 self.paused = False
                 self.phase = "idle"
-                self.progress = "已停止" if self._stop_requested else "完成"
+                self.progress = ("换版被拒，训练中止" if self._halt
+                                 else "已停止" if self._stop_requested
+                                 else "完成")
                 self.finished_at = time.time()
                 self.active_scratch = None
                 self._cv.notify_all()
@@ -192,9 +204,25 @@ class TrainingManager:
             self._assert_unchanged(before_digest, before_step)
             return
 
-        # 全部微批成功 -> 原子发布
+        # 全部微批成功 -> 原子发布（先试换版，限额不足则不发布）
         with self._lock:
-            self.committed.assign(before)
+            change = self.batches.try_advance(self.committed, self.step + 1)
+            if not change.ok:
+                with self._lock:
+                    self.last_error = change.message
+                    self._halt = True
+                    self.last_failed_usage = {
+                        "error_type": "VersionChangeRejected",
+                        "detail": change.detail,
+                        "scratch_write_rows": scratch.bytes_written_rows,
+                        "scratch_read_rows": scratch.bytes_read_rows,
+                    }
+                    self.phase = "failed"
+                    self.progress = "换版限额不足，本步未提交"
+                scratch.clear()
+                self._assert_unchanged(before_digest, before_step)
+                return
+            self.committed = before
             self.step += 1
             record = {
                 "step": self.step,
@@ -205,12 +233,15 @@ class TrainingManager:
                 "recompute_rows": usage.recompute_rows,
                 "strategy_counts": dict(usage.strategy_counts),
                 "microbatches": usage.microbatches,
+                "version": self.batches.current_version,
+                "prediction_bytes": self.batches.usage()["prediction_bytes"],
             }
             self.last_usage = record
             self.history.append(record)
             self.loss_log.append({"step": self.step, "loss": usage.loss})
             self.phase = "committed"
-            self.progress = "第 %d 步已提交" % self.step
+            self.progress = "第 %d 步已提交（批次换版 v%d）" % (
+                self.step, self.batches.current_version)
         scratch.clear()
 
     def _assert_unchanged(self, digest_before: str, step_before: int) -> None:
@@ -238,6 +269,9 @@ class TrainingManager:
                 "n_samples": X.shape[0],
                 "n_features": X.shape[1],
                 "n_targets": Y.shape[1],
+                "target_names": list(TARGET_NAMES),
+                "batch_state": self.batches.view(),
+                "batch_options": self.batches.options(current_params=self.committed),
             }
 
 

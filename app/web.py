@@ -7,6 +7,7 @@ import numpy as np
 from flask import Flask, jsonify, render_template, request
 
 from . import engine
+from .batches import BatchError
 from .data import X, Y
 from .state import RunConfig, manager
 
@@ -141,16 +142,89 @@ def full_batch_reference():
 def reset():
     if manager.running:
         return jsonify({"ok": False, "error": "训练进行中，无法重置"}), 400
-    manager.committed = engine.Params.init(X.shape[1], 16, Y.shape[1])
-    manager.step = 0
-    manager.history.clear()
-    manager.loss_log.clear()
-    manager.last_usage = None
-    manager.last_error = None
-    manager.last_failed_usage = None
-    manager.phase = "idle"
-    manager.progress = "已重置为初始权重"
-    return jsonify({"ok": True, "status": manager.snapshot()})
+    with manager._lock:
+        change = manager.batches.try_advance(manager.committed, 0)
+        if not change.ok:
+            return jsonify({"ok": False, "error": change.message,
+                            "detail": change.detail}), 409
+        manager.committed = engine.Params.init(X.shape[1], 16, Y.shape[1])
+        manager.step = 0
+        manager.history.clear()
+        manager.loss_log.clear()
+        manager.last_usage = None
+        manager.last_error = None
+        manager.last_failed_usage = None
+        manager.phase = "idle"
+        manager.progress = "已重置为初始权重（批次换版 v%d）" % (
+            manager.batches.current_version)
+    return jsonify({"ok": True, "status": manager.snapshot(),
+                    "version_change": change.detail})
+
+
+# ---------------------------------------------------------------- 批次
+def _batch_error(exc: BatchError, status: int = 400):
+    return jsonify({"ok": False, "error": str(exc)}), status
+
+
+@app.get("/api/batches")
+def batches_view():
+    return jsonify({"ok": True, "batch_state": manager.batches.view()})
+
+
+@app.post("/api/batches/limits")
+def batch_limits():
+    payload = request.json or {}
+    try:
+        resident = int(payload.get("resident_limit"))
+        preinfer = int(payload.get("preinfer_limit"))
+        with manager._lock:
+            state = manager.batches.configure(resident, preinfer)
+    except (TypeError, ValueError):
+        return _batch_error(BatchError("两项限额都必须是整数"))
+    except BatchError as exc:
+        return _batch_error(exc, 409)
+    return jsonify({"ok": True, "batch_state": state})
+
+
+@app.post("/api/batches/open")
+def batch_open():
+    payload = request.json or {}
+    try:
+        with manager._lock:
+            result = manager.batches.open_batch(
+                payload.get("readings"), manager.committed, manager.step)
+    except BatchError as exc:
+        return _batch_error(exc, 409)
+    return jsonify({"ok": True, "batch": result,
+                    "batch_state": manager.batches.view()})
+
+
+@app.post("/api/batches/<int:batch_id>/close")
+def batch_close(batch_id: int):
+    try:
+        with manager._lock:
+            result = manager.batches.close_batch(batch_id)
+    except BatchError as exc:
+        return _batch_error(exc, 404)
+    return jsonify({"ok": True, **result,
+                    "batch_state": manager.batches.view()})
+
+
+@app.post("/api/batches/<int:batch_id>/predict")
+def batch_predict(batch_id: int):
+    payload = request.json or {}
+    try:
+        start = int(payload.get("start", 0))
+        end = int(payload.get("end", payload.get("start", 0)))
+    except (TypeError, ValueError):
+        return _batch_error(BatchError("行段 start/end 必须是整数"))
+    try:
+        with manager._lock:
+            result = manager.batches.predict_segment(batch_id, start, end)
+    except BatchError as exc:
+        return _batch_error(exc, 404 if "不存在" in str(exc) else 400)
+    return jsonify({"ok": True, **result,
+                    "batch_state": manager.batches.view()})
 
 
 def main() -> None:

@@ -312,6 +312,294 @@ def test_http():
           r.get_json()["ok"] and web_mgr.step == 0)
 
 
+# --------------------------------------------------- 7. 批次注册与取段
+def test_batch_store():
+    print("\n== 7. 批次：开批只登记、按行段现算、常驻字节计量 ==")
+    from app import engine as eng
+    from app.batches import (BYTES_PER_FLOAT64, MAX_OPEN_BATCHES,
+                             BatchError, BatchStore, params_nbytes)
+
+    store = BatchStore()
+    try:
+        store.open_batch(X[:4], engine.Params.init(8, 16, 2), 0)
+        check("未设限额时拒绝开批", False)
+    except BatchError:
+        check("未设限额时拒绝开批", True)
+
+    store.configure(1 << 20, 0)
+    p0 = engine.Params.init(8, 16, 2)
+
+    calls: list[tuple[int, str]] = []
+    orig = eng.inference
+
+    def spy(params, x):
+        calls.append((int(x.shape[0]), "infer"))
+        return orig(params, x)
+
+    eng.inference = spy
+    try:
+        opened = store.open_batch(X[:64], p0, 0)
+        check("开批只登记读数、不产生任何推理调用", calls == [])
+        check("开批常驻 = 读数 64×8×8 字节",
+              opened["resident_bytes"] == 64 * 8 * BYTES_PER_FLOAT64,
+              str(opened["resident_bytes"]))
+        check("开批记录当时版本与步数",
+              opened["version"] == 0 and opened["opened_step"] == 0
+              and opened["mode"] == "model")
+
+        got = store.predict_segment(opened["batch_id"], 10, 23)
+        check("取段现算只处理所请求的 13 行",
+              got["computed_rows"] == 13 and calls == [(13, "infer")],
+              str(calls))
+        check("取段结果与开批时权重直接推理逐元素相等",
+              np.array_equal(np.asarray(got["prediction"]),
+                             orig(p0, X[10:23])))
+        check("取段标注来源 on_demand 与版次",
+              got["source"] == "on_demand" and got["version"] == 0)
+
+        got2 = store.predict_segment(opened["batch_id"], 10, 23)
+        check("同一行段重取仍按现算并再次计量",
+              got2["source"] == "on_demand"
+              and calls == [(13, "infer"), (13, "infer")],
+              str(calls))
+
+        # 上限只能在首批打开前设置
+        try:
+            store.configure(1 << 20, 0)
+            check("已开批后重设限额被拒绝", False)
+        except BatchError:
+            check("已开批后重设限额被拒绝", True)
+    finally:
+        eng.inference = orig
+
+    # 行数 / 通道 / 批次数量约束
+    store2 = BatchStore()
+    store2.configure(1 << 20, 0)
+    p = engine.Params.init(8, 16, 2)
+    bad_cases = [
+        ("空批次（0 行）", np.zeros((0, 8))),
+        ("超过 128 行", np.zeros((129, 8))),
+        ("通道数不是 8", np.zeros((4, 7))),
+        ("含 NaN", np.full((4, 8), np.nan)),
+    ]
+    for tag, rows in bad_cases:
+        try:
+            store2.open_batch(rows, p, 0)
+            check(f"拒绝{tag}", False)
+        except BatchError:
+            check(f"拒绝{tag}", True)
+    ids = [store2.open_batch(X[i:i + 1], p, 0)["batch_id"] for i in range(4)]
+    check("最多同时打开 4 个批次", len(ids) == MAX_OPEN_BATCHES == 4)
+    try:
+        store2.open_batch(X[:1], p, 0)
+        check("第 5 个批次被拒绝", False)
+    except BatchError:
+        check("第 5 个批次被拒绝", True)
+    before = store2.usage()["resident_bytes"]
+    closed = store2.close_batch(ids[0])
+    release = before - store2.usage()["resident_bytes"]
+    check("关闭批次释放其全部常驻字节",
+          release == 1 * 8 * BYTES_PER_FLOAT64
+          and closed["usage"]["open_batches"] == 3, str(release))
+
+    # 常驻上限精确拦截
+    store3 = BatchStore()
+    store3.configure(64 * 8 * BYTES_PER_FLOAT64, 0)
+    store3.open_batch(X[:64], p, 0)
+    try:
+        store3.open_batch(X[:1], p, 0)
+        check("常驻上限不足时拒绝开批", False)
+    except BatchError:
+        check("常驻上限不足时拒绝开批", True)
+    check("被拒绝的开批不占用任何字节",
+          store3.usage()["resident_bytes"]
+          == 64 * 8 * BYTES_PER_FLOAT64)
+
+
+# --------------------------------------- 8. 换版：保留模型 / 整批预测
+def _quiet_step(mgr, mb_size=16, steps=1):
+    cfg = RunConfig(mb_size=mb_size, lr=0.05, steps=steps,
+                    mem_budget=128, disk_budget=0, recompute_budget=0)
+    mgr.start(cfg)
+    wait_idle(mgr)
+
+
+def test_version_change():
+    print("\n== 8. 训练提交 / 重置换版：逐批选择、同版共享、限额拦截 ==")
+    from app import engine as eng
+    from app.batches import BYTES_PER_FLOAT64, BatchError, params_nbytes
+
+    # --- 8a. 保留原模型：批次在换版后仍用开批时的权重 ---
+    mgr = TrainingManager()
+    p_old = mgr.committed
+    old_bytes = params_nbytes(p_old)
+    mgr.batches.configure(1 << 20, 0)
+    b = mgr.batches.open_batch(X[:40], p_old, 0)
+    b2 = mgr.batches.open_batch(X[40:80], p_old, 0)
+    check("同版两个批次共享同一份模型（版本表为空）",
+          mgr.batches.usage()["model_bytes"] == 0)
+    _quiet_step(mgr)
+    u = mgr.batches.usage()
+    check("提交后换版成功且步数 +1",
+          mgr.step == 1 and mgr.last_error is None
+          and u["current_version"] == 1)
+    check("两个批次保留模型时只计一份历史模型字节",
+          u["model_bytes"] == old_bytes and u["model_versions"] == 1,
+          str(u))
+    check("换版后批次版次仍为 0、步数前进到 1",
+          [x["version"] for x in mgr.batches.view()["batches"]] == [0, 0]
+          and u["current_step"] == 1)
+    got = mgr.batches.predict_segment(b["batch_id"], 0, 40)
+    check("换版后取段仍与开批时旧模型推理一致",
+          np.array_equal(np.asarray(got["prediction"]),
+                         eng.inference(p_old, X[:40])))
+    newb = mgr.batches.open_batch(X[80:84], mgr.committed, mgr.step)
+    check("换版后新开批次钉在新版次",
+          newb["version"] == 1 and newb["opened_step"] == 1)
+
+    # 关闭旧版两个批次后历史模型随之释放
+    mgr.batches.close_batch(b["batch_id"])
+    mgr.batches.close_batch(b2["batch_id"])
+    check("旧版批次全部关闭后历史模型字节归零",
+          mgr.batches.usage()["model_bytes"] == 0)
+
+    # --- 8b. 存整批预测：释放读数，取段不再现算 ---
+    mgr2 = TrainingManager()
+    old2 = mgr2.committed
+    mgr2.batches.configure(3000, 40)
+    batch = mgr2.batches.open_batch(X[:40], old2, 0)
+    calls = []
+    orig = eng.inference
+
+    def spy(params, x):
+        calls.append(int(x.shape[0]))
+        return orig(params, x)
+
+    eng.inference = spy
+    try:
+        _quiet_step(mgr2)
+    finally:
+        eng.inference = orig
+    check("常驻紧、允许提前推理时提交成功",
+          mgr2.step == 1 and mgr2.last_error is None, mgr2.last_error or "")
+    view = mgr2.batches.usage()
+    check("换版为整批预测：提前推理整批 40 行并释放读数",
+          calls == [40] and view["last_preinfer_rows"] == 40
+          and view["input_bytes"] == 0
+          and view["prediction_bytes"]
+          == 40 * 2 * BYTES_PER_FLOAT64, str((calls, view)))
+    got = mgr2.batches.predict_segment(batch["batch_id"], 5, 9)
+    check("整批预测批次取段直接命中存量、不再现算",
+          got["source"] == "stored" and got["computed_rows"] == 0
+          and np.array_equal(np.asarray(got["prediction"]),
+                             orig(old2, X[5:9])))
+    check("整批预测批次取段结果与旧模型现算一致",
+          np.array_equal(np.asarray(got["prediction"]),
+                         eng.inference(old2, X[5:9])))
+
+    # --- 8c. 限额不足：拒绝换版，训练步 / 模型 / 批次照旧 ---
+    mgr3 = TrainingManager()
+    mgr3.batches.configure(34000, 8)   # 4×128 行保留模型需 34560 字节 > 上限
+    ids = [mgr3.batches.open_batch(X[:128], mgr3.committed, 0)["batch_id"]
+           for _ in range(4)]
+    digest_before = mgr3.committed.digest()
+    before_batches = mgr3.batches.view()["batches"]
+    _quiet_step(mgr3)
+    check("两项限额不足时训练步被拒绝且给出提示",
+          mgr3.step == 0 and mgr3.last_error is not None
+          and "限额不足" in mgr3.last_error, mgr3.last_error or "")
+    check("拒绝换版后模型与步数原样",
+          mgr3.committed.digest() == digest_before and mgr3.step == 0)
+    check("拒绝换版后批次版次、模式、用量原样",
+          mgr3.batches.view()["batches"] == before_batches
+          and mgr3.batches.current_version == 0)
+    rejected = mgr3.batches.view()["last_change"]
+    check("拒绝记录包含不可行方案与最小常驻量",
+          rejected["ok"] is False
+          and "min_resident_option" in rejected["detail"])
+
+    # --- 8d. 重置同样走换版流程 ---
+    mgr4 = TrainingManager()
+    mgr4.batches.configure(9000, 8)   # 保模型 10128 > 9000，转预测需 128 > 8
+    mgr4.batches.open_batch(X[:128], mgr4.committed, 0)
+    res = mgr4.batches.try_advance(mgr4.committed, 0)
+    check("重置前的换版同样受限额约束", res.ok is False
+          and mgr4.batches.current_version == 0)
+
+
+    # 多个历史版本按引用计数各自保留、关闭最后一个引用后释放
+    mgr5 = TrainingManager()
+    mgr5.batches.configure(1 << 20, 0)
+    v0b = mgr5.batches.open_batch(X[:8], mgr5.committed, 0)
+    _quiet_step(mgr5)
+    v1b = mgr5.batches.open_batch(X[:8], mgr5.committed, 1)
+    _quiet_step(mgr5)
+    view5 = mgr5.batches.view()
+    check("跨两次换版的批次各自持有其开批版次",
+          [x["version"] for x in view5["batches"]] == [0, 1]
+          and [v["version"] for v in view5["versions"]] == [0, 1]
+          and view5["model_bytes"] == 2 * old_bytes,
+          str(view5["versions"]))
+    mgr5.batches.close_batch(v0b["batch_id"])
+    check("关闭引用 v0 的批次只释放 v0",
+          mgr5.batches.view()["model_bytes"] == old_bytes)
+    mgr5.batches.close_batch(v1b["batch_id"])
+    check("全部批次关闭后无历史模型常驻",
+          mgr5.batches.view()["model_bytes"] == 0
+          and mgr5.batches.view()["versions"] == [])
+
+    # --- 8e. 批次 HTTP 接口 ---
+
+
+def test_batch_http():
+    print("\n== 8f. 批次 HTTP 接口 ==")
+    from app.state import manager as web_mgr
+    from app.batches import BYTES_PER_FLOAT64
+    client = app.test_client()
+    # 清掉此前 HTTP 测试遗留的批次（若有）
+    for b in list(web_mgr.batches.batches.values()):
+        web_mgr.batches.close_batch(b.batch_id)
+    r = client.post("/api/batches/open", json={"readings": X[:4].tolist()})
+    check("未设限额时开批返回 409", r.status_code == 409
+          and not r.get_json()["ok"])
+    r = client.post("/api/batches/limits",
+                    json={"resident_limit": 1 << 20, "preinfer_limit": 64})
+    check("设置两项限额 200", r.status_code == 200 and r.get_json()["ok"])
+    r = client.post("/api/batches/open", json={"readings": X[:32].tolist()})
+    body = r.get_json()
+    check("开批返回批次号、版次与常驻量",
+          r.status_code == 200 and body["ok"]
+          and body["batch"]["rows"] == 32
+          and body["batch"]["resident_bytes"]
+          == 32 * 8 * BYTES_PER_FLOAT64)
+    bid = body["batch"]["batch_id"]
+    r = client.post(f"/api/batches/{bid}/predict",
+                    json={"start": 4, "end": 12})
+    pbody = r.get_json()
+    check("取行段返回温度/振动两列预测",
+          r.status_code == 200 and pbody["ok"]
+          and pbody["rows"] == 8 and len(pbody["prediction"][0]) == 2
+          and pbody["targets"] == ["温度", "振动"]
+          and pbody["computed_rows"] == 8)
+    r = client.post(f"/api/batches/{bid}/predict",
+                    json={"start": 0, "end": 999})
+    check("非法行段返回 400", r.status_code == 400)
+    r = client.post(f"/api/batches/{bid}/predict",
+                    json={"start": 0, "end": 2})
+    called = client.post("/api/reference/full_batch", json={"lr": 0.05})
+    check("有打开批次时整批对照仍不影响提交态",
+          called.get_json()["ok"]
+          and called.get_json()["committed_digest"]
+          == web_mgr.committed.digest())
+    r = client.post(f"/api/batches/{bid}/close")
+    check("关闭批次释放常驻字节",
+          r.status_code == 200 and r.get_json()["ok"]
+          and r.get_json()["batch_state"]["open_batches"] == 0
+          and r.get_json()["batch_state"]["resident_bytes"] == 0)
+    r = client.post(f"/api/batches/{bid}/predict", json={"start": 0, "end": 1})
+    check("已关闭批次取段返回 404", r.status_code == 404)
+
+
 def main() -> int:
     test_dataset()
     test_equivalence()
@@ -320,6 +608,9 @@ def main() -> int:
     test_scratch_faults()
     test_pause_inference()
     test_http()
+    test_batch_store()
+    test_version_change()
+    test_batch_http()
     print("\n" + "=" * 68)
     total = len(results)
     passed = sum(1 for _, ok, _ in results if ok)

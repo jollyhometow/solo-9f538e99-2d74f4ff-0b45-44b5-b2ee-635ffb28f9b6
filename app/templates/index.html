@@ -37,6 +37,20 @@
   .budgets { background:#fefce8; border:1px solid #fde68a; border-radius:8px; padding:8px 10px; margin-top:8px; font-size:12px; }
   #inferOut { white-space:pre-wrap; font-size:12px; }
   .strat-memory { color:#1d4ed8; } .strat-disk { color:#b45309; } .strat-recompute { color:#7c3aed; }
+  textarea { width:100%; min-height:110px; padding:6px 8px; border:1px solid var(--bd); border-radius:6px; font:12px/1.5 ui-monospace,monospace; }
+  .batch-item { border:1px solid var(--bd); border-radius:8px; padding:8px 10px; margin-top:8px; font-size:12px; }
+  .batch-item .hd { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  .batch-item .hd b { font-size:13px; }
+  .mode-model { background:#1d4ed8; } .mode-predictions { background:#7c3aed; }
+  .seg { display:grid; grid-template-columns:1fr 1fr auto; gap:6px; margin-top:6px; }
+  .seg input { padding:4px 6px; }
+  .seg button { margin-top:0; padding:4px 10px; }
+  #predOut { white-space:pre-wrap; font-size:11px; max-height:200px; }
+  .limits { background:#eff6ff; border:1px solid #bfdbfe; border-radius:8px; padding:8px 10px; margin-bottom:8px; font-size:12px; }
+  .small { font-size:11px; }
+  .seg2 { display:grid; grid-template-columns:2fr 1fr 1fr 1fr auto; gap:6px; align-items:center; }
+  .seg2 input { padding:4px 6px; }
+  .seg2 button { margin-top:0; padding:4px 10px; }
 </style>
 </head>
 <body>
@@ -47,6 +61,34 @@
 <main>
   <section>
     <div class="card">
+      <h2>0. 巡检批次（读数登记 → 按行段取温度/振动预测）</h2>
+      <div class="limits">
+        <b>两项限额（首批打开前设置）</b>
+        <div class="row2">
+          <div><label>总常驻字节上限</label><input id="resident_limit" type="number" value="200000" min="0"></div>
+          <div><label>每次换版可提前推理行数上限</label><input id="preinfer_limit" type="number" value="128" min="0"></div>
+        </div>
+        <button id="btnLimits" class="secondary">设置限额</button>
+        <span id="limitsMsg" class="muted small"></span>
+      </div>
+      <div class="muted">每行 8 路读数、逗号或空格分隔；每批 1～128 行，最多同时 4 批。开批只登记读数，预测在取行段时才计算（或换版时提前整批计算）。</div>
+      <label>粘贴读数（每行一条）</label>
+      <textarea id="readings" placeholder="0.1, -0.3, 1.2, ...（8 个数）"></textarea>
+      <button id="btnOpen">开批</button>
+      <span id="openMsg" class="err small"></span>
+      <div id="batchList"></div>
+      <h2 style="margin-top:14px">取段预测</h2>
+      <div class="seg2">
+        <input id="segBatch" type="number" placeholder="批次号">
+        <input id="segStart" type="number" placeholder="起（含）" value="0">
+        <input id="segEnd" type="number" placeholder="止（不含）" value="1">
+        <button id="btnPredict">领取预测</button>
+      </div>
+      <div id="predMsg" class="err small"></div>
+      <pre id="predOut">尚未领取</pre>
+    </div>
+
+    <div class="card" style="margin-top:16px">
       <h2>1. 训练配置与提交</h2>
       <div class="row2">
         <div><label>微批大小（行）</label><input id="mb_size" type="number" value="16" min="1"></div>
@@ -117,8 +159,30 @@
       <table id="mbTable"><tr><th>#</th><th>行数</th><th>首层输出策略</th></tr></table>
       <h2 style="margin-top:14px">提交历史</h2>
       <table id="histTable">
-        <tr><th>步</th><th>loss</th><th>内存峰值</th><th>写盘</th><th>读盘</th><th>重算</th><th>策略计数(内存/盘/重算)</th></tr>
+        <tr><th>步</th><th>版次</th><th>loss</th><th>内存峰值</th><th>写盘</th><th>读盘</th><th>重算</th><th>策略计数(内存/盘/重算)</th></tr>
       </table>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <h2>批次常驻用量与版次</h2>
+      <div class="kv">
+        <b>两项限额</b><span id="limInfo">未设置</span>
+        <b>总常驻字节</b><span id="resBytes">0</span>
+        <b>其中输入 / 预测 / 历史模型</b><span id="resSplit">0 / 0 / 0</span>
+        <b>最近一次换版提前推理行数</b><span id="preinferRows">0</span>
+        <b>打开批次 / 模型版本数</b><span id="openInfo">0 / 0</span>
+        <b>现行版次（提交步）</b><span id="verInfo">v0（第 0 步）</span>
+      </div>
+      <h2 style="margin-top:14px">批次明细</h2>
+      <table id="batchTable">
+        <tr><th>批次</th><th>版次</th><th>开批步</th><th>行数</th><th>留存方式</th><th>输入字节</th><th>预测字节</th><th>取段次数</th></tr>
+      </table>
+      <h2 style="margin-top:14px">换版方案预览</h2>
+      <table id="optionTable">
+        <tr><th>批次</th><th>行数</th><th>保留原模型（读数+共享模型）</th><th>存整批预测（释放读数）</th><th>换版时需提前推理</th></tr>
+      </table>
+      <h2 style="margin-top:14px">换版逐批选择</h2>
+      <div id="changeInfo" class="muted small">尚无换版</div>
     </div>
   </section>
 </main>
@@ -171,9 +235,97 @@ async function refresh() {
       u.microbatches.map(m=>`<tr><td>${m.index}</td><td>${m.rows}</td><td>${stratTag(m.strategy)}</td></tr>`).join('');
   }
   const h = $('histTable');
-  h.innerHTML = '<tr><th>步</th><th>loss</th><th>内存峰值</th><th>写盘</th><th>读盘</th><th>重算</th><th>策略计数(内存/盘/重算)</th></tr>' +
-    s.history.map(r=>`<tr><td>${r.step}</td><td>${r.loss.toExponential(3)}</td><td>${r.mem_peak_rows}</td><td>${r.scratch_write_rows}</td><td>${r.scratch_read_rows}</td><td>${r.recompute_rows}</td><td>${r.strategy_counts.memory}/${r.strategy_counts.disk}/${r.strategy_counts.recompute}</td></tr>`).join('');
+  h.innerHTML = '<tr><th>步</th><th>版次</th><th>loss</th><th>内存峰值</th><th>写盘</th><th>读盘</th><th>重算</th><th>策略计数(内存/盘/重算)</th></tr>' +
+    s.history.map(r=>`<tr><td>${r.step}</td><td>v${r.version ?? '-'}</td><td>${r.loss.toExponential(3)}</td><td>${r.mem_peak_rows}</td><td>${r.scratch_write_rows}</td><td>${r.scratch_read_rows}</td><td>${r.recompute_rows}</td><td>${r.strategy_counts.memory}/${r.strategy_counts.disk}/${r.strategy_counts.recompute}</td></tr>`).join('');
+
+  const bs = s.batch_state;
+  $('limInfo').textContent = bs.configured
+    ? `常驻 ${bs.resident_limit} 字节 / 每次换版提前推理 ${bs.preinfer_limit} 行`
+    : '未设置（首批打开前设置）';
+  $('resBytes').textContent = `${bs.resident_bytes} 字节`;
+  $('resSplit').textContent = `${bs.input_bytes} / ${bs.prediction_bytes} / ${bs.model_bytes}`;
+  $('preinferRows').textContent = `${bs.last_preinfer_rows} 行（上限 ${bs.preinfer_limit ?? '-'}）`;
+  $('openInfo').textContent = `${bs.open_batches} / ${bs.max_open_batches} 批 · ${bs.model_versions} 个版本`;
+  $('verInfo').textContent = `v${bs.current_version}（第 ${bs.current_step} 步）`;
+  const bt = $('batchTable');
+  bt.innerHTML = '<tr><th>批次</th><th>版次</th><th>开批步</th><th>行数</th><th>留存方式</th><th>输入字节</th><th>预测字节</th><th>取段次数</th></tr>' +
+    bs.batches.map(b=>`<tr><td>#${b.batch_id}</td><td>v${b.version}</td><td>${b.opened_step}</td><td>${b.rows}</td>` +
+      `<td>${b.mode==='model'?'保留模型+读数':'整批预测'}</td><td>${b.input_bytes}</td><td>${b.prediction_bytes}</td><td>${b.claims}</td></tr>`).join('');
+  const last = bs.last_change;
+  $('changeInfo').innerHTML = !last ? '尚无换版' : last.ok
+    ? `<span class="ok-txt">${last.message}</span>：` + last.detail.choices.map(c=>
+        `#${c.batch_id} ${c.rows} 行 → ${c.strategy==='model'?'保留原模型':'存整批预测'}`).join('；') +
+      `（提前推理 ${last.detail.materialized_rows} 行，换版后常驻 ${last.detail.resident_bytes_after} 字节）`
+    : `<span class="err">${last.message}</span>`;
+  const opt = s.batch_options;
+  const ot = $('optionTable');
+  ot.innerHTML = '<tr><th>批次</th><th>行数</th><th>保留原模型（读数+共享模型）</th><th>存整批预测（释放读数）</th><th>换版时需提前推理</th></tr>' +
+    (opt && opt.per_batch ? opt.per_batch.map(o=>`<tr><td>#${o.batch_id}</td><td>${o.rows}</td>` +
+      `<td>${o.keep_model_bytes} B</td><td>${o.store_predictions_bytes} B</td>` +
+      `<td>${o.row_blocking ? o.rows + ' 行' : '已存量预测'}</td></tr>`).join('') : '');
+  renderBatches(bs.batches);
 }
+
+let knownBatchIds = new Set();
+function renderBatches(batches) {
+  const box = $('batchList');
+  box.innerHTML = batches.map(b=>`
+    <div class="batch-item">
+      <div class="hd"><b>批次 #${b.batch_id}</b>
+        <span class="tag ${b.mode==='model'?'mode-model':'mode-predictions'}">v${b.version} · ${b.mode==='model'?'保留模型+读数':'整批预测'}</span></div>
+      <div class="muted">${b.rows} 行 · 开批步 ${b.opened_step} · 输入 ${b.input_bytes} B · 预测 ${b.prediction_bytes} B · 取段 ${b.claims} 次</div>
+      <button class="secondary" style="margin-top:6px" onclick="closeBatch(${b.batch_id})">关闭批次</button>
+    </div>`).join('') || '<div class="muted">尚无打开批次</div>';
+  // 新开批次自动填入取段批次号
+  for (const b of batches) {
+    if (!knownBatchIds.has(b.batch_id)) {
+      knownBatchIds.add(b.batch_id);
+      if (!$('segBatch').value) $('segBatch').value = b.batch_id;
+    }
+  }
+}
+
+async function closeBatch(id) {
+  const r = await api(`/api/batches/${id}/close`);
+  if (!r.ok) { $('openMsg').textContent = r.error; return; }
+  refresh();
+}
+
+$('btnLimits').onclick = async () => {
+  $('limitsMsg').textContent = '';
+  const r = await api('/api/batches/limits',
+    {resident_limit: +$('resident_limit').value, preinfer_limit: +$('preinfer_limit').value});
+  $('limitsMsg').textContent = r.ok ? '已设置' : r.error;
+  $('limitsMsg').className = r.ok ? 'ok-txt small' : 'err small';
+  refresh();
+};
+$('btnOpen').onclick = async () => {
+  $('openMsg').textContent = '';
+  const text = $('readings').value.trim();
+  if (!text) { $('openMsg').textContent = '请粘贴读数'; return; }
+  const readings = text.split('\n').map(line => line.trim()).filter(Boolean)
+    .map(line => line.split(/[,，\s]+/).map(Number));
+  if (readings.some(row => row.length !== 8 || row.some(Number.isNaN))) {
+    $('openMsg').textContent = '每行必须是 8 个数字（逗号/空格分隔）'; return;
+  }
+  const r = await api('/api/batches/open', {readings});
+  if (!r.ok) { $('openMsg').textContent = r.error; return; }
+  $('readings').value = '';
+  $('segBatch').value = r.batch.batch_id;
+  refresh();
+};
+$('btnPredict').onclick = async () => {
+  $('predMsg').textContent = '';
+  const id = +$('segBatch').value;
+  const start = +$('segStart').value, end = +$('segEnd').value;
+  const r = await api(`/api/batches/${id}/predict`, {start, end});
+  if (!r.ok) { $('predMsg').textContent = r.error; $('predOut').textContent = '领取失败'; return; }
+  $('predOut').textContent =
+    `批次 #${r.batch_id} · 版次 v${r.version}（开批步 ${r.opened_step}）· 行段 [${r.start}, ${r.end}) · ${r.mode==='model'?'开批时权重现算':'存量整批预测'}\n` +
+    `本次现算 ${r.computed_rows} 行 · 目标 [${r.targets.join(', ')}]\n` +
+    JSON.stringify(r.prediction);
+  refresh();
+};
 $('btnStart').onclick = async () => {
   $('formMsg').textContent = '';
   const body = {

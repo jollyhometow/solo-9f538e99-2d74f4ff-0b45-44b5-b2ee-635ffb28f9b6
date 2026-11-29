@@ -9,6 +9,7 @@ import numpy as np
 N_SAMPLES = 128
 N_FEATURES = 8
 N_TARGETS = 2
+TARGET_NAMES = ("温度", "振动")
 SEED = 20261128
 
 
