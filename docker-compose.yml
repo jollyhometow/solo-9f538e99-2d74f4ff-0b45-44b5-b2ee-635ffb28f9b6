@@ -1,0 +1,7 @@
+services:
+  trainer:
+    build: .
+    container_name: microbatch-trainer
+    ports:
+      - "8000:8000"
+    restart: unless-stopped

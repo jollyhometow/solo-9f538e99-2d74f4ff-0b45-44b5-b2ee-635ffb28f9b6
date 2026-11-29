@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>微批 SGD 训练台 · 线性→BN→ReLU→线性</title>
+<style>
+  :root { --bd:#d7dce3; --bg:#f5f7fa; --ok:#1a7f37; --warn:#b45309; --err:#b91c1c; --blue:#1d4ed8; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.6 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:#1f2937; }
+  header { background:#111827; color:#fff; padding:14px 24px; }
+  header h1 { margin:0; font-size:18px; }
+  header p { margin:4px 0 0; color:#9ca3af; font-size:12px; }
+  main { display:grid; grid-template-columns: 380px 1fr; gap:16px; padding:16px 24px; }
+  .card { background:#fff; border:1px solid var(--bd); border-radius:10px; padding:16px; }
+  .card h2 { margin:0 0 10px; font-size:15px; border-bottom:1px solid var(--bd); padding-bottom:8px; }
+  label { display:block; font-size:12px; color:#374151; margin:8px 0 2px; }
+  input[type=number] { width:100%; padding:6px 8px; border:1px solid var(--bd); border-radius:6px; font-size:13px; }
+  .row2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  button { margin-top:10px; padding:7px 14px; border:0; border-radius:6px; background:var(--blue); color:#fff; cursor:pointer; font-size:13px; }
+  button.secondary { background:#4b5563; }
+  button.warn { background:var(--warn); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .chk { display:flex; align-items:center; gap:6px; margin-top:8px; font-size:12px; }
+  .chk input { width:auto; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th,td { border:1px solid var(--bd); padding:5px 7px; text-align:right; }
+  th:first-child,td:first-child { text-align:left; }
+  .kv { display:grid; grid-template-columns:160px 1fr; gap:4px 10px; font-size:13px; }
+  .kv b { color:#374151; }
+  .tag { display:inline-block; padding:1px 8px; border-radius:999px; font-size:11px; color:#fff; }
+  .tag.run { background:var(--blue);} .tag.pause { background:var(--warn);}
+  .tag.idle { background:#4b5563;} .tag.fail { background:var(--err);} .tag.ok { background:var(--ok);}
+  .err { color:var(--err); font-size:12px; white-space:pre-wrap; }
+  .ok-txt { color:var(--ok); }
+  .muted { color:#6b7280; font-size:12px; }
+  pre { background:#0f172a; color:#d1fae5; padding:10px; border-radius:8px; font-size:11px; overflow:auto; max-height:220px; }
+  .budgets { background:#fefce8; border:1px solid #fde68a; border-radius:8px; padding:8px 10px; margin-top:8px; font-size:12px; }
+  #inferOut { white-space:pre-wrap; font-size:12px; }
+  .strat-memory { color:#1d4ed8; } .strat-disk { color:#b45309; } .strat-recompute { color:#7c3aed; }
+</style>
+</head>
+<body>
+<header>
+  <h1>微批 SGD 训练台</h1>
+  <p>模型: Linear → BatchNorm → ReLU → Linear（float64）｜数据集: 内置传感器回归，<span id="dsInfo">…</span> 个样本行｜预算三项均按样本行计量</p>
+</header>
+<main>
+  <section>
+    <div class="card">
+      <h2>1. 训练配置与提交</h2>
+      <div class="row2">
+        <div><label>微批大小（行）</label><input id="mb_size" type="number" value="16" min="1"></div>
+        <div><label>学习率 lr</label><input id="lr" type="number" step="0.001" value="0.05"></div>
+      </div>
+      <div class="row2">
+        <div><label>整批更新步数</label><input id="steps" type="number" value="1" min="1"></div>
+        <div><label>（样本总数见右侧）</label><input disabled value="N" id="nInfo"></div>
+      </div>
+      <div class="budgets">
+        <b>首层输出预算（按样本行）</b>
+        <div class="row2">
+          <div><label>内存驻留峰值上限</label><input id="mem_budget" type="number" value="128" min="0"></div>
+          <div><label>暂存累计写盘上限</label><input id="disk_budget" type="number" value="0" min="0"></div>
+        </div>
+        <label>额外重算量上限</label><input id="recompute_budget" type="number" value="0" min="0">
+        <div class="chk"><input type="checkbox" id="fail_write"><label style="margin:0">模拟下一次暂存<b>写</b>失败</label></div>
+        <div class="chk"><input type="checkbox" id="fail_read"><label style="margin:0">模拟下一次暂存<b>读</b>失败</label></div>
+      </div>
+      <button id="btnStart">提交训练</button>
+      <button id="btnPause" class="warn" disabled>暂停</button>
+      <button id="btnResume" class="secondary" disabled>继续</button>
+      <button id="btnStop" class="secondary" disabled>停止（丢弃当前步）</button>
+      <button id="btnReset" class="secondary">重置权重</button>
+      <div id="formMsg" class="err"></div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <h2>2. 暂停期间试推理（只读最近完整提交的权重）</h2>
+      <div class="muted">留空则取数据集前 3 行；也可输入逗号分隔的一行特征（维度=<span id="dimInfo">…</span>）。</div>
+      <label>输入特征行（每行一组，逗号分隔）</label>
+      <input id="inferInput" type="text" placeholder="留空 = 数据集前 3 行">
+      <button id="btnInfer">试推理</button>
+      <div id="inferOut" class="muted"></div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <h2>3. 整批对照（不改变提交态）</h2>
+      <div class="muted">在当前提交态的独立副本上跑一次整批 SGD，输出权重摘要供与微批结果核对。训练运行中不可用。</div>
+      <button id="btnRef" class="secondary">跑一次整批参照</button>
+      <pre id="refOut">尚未运行</pre>
+    </div>
+  </section>
+
+  <section>
+    <div class="card">
+      <h2>运行状态</h2>
+      <div class="kv">
+        <b>状态</b><span id="stPhase"><span class="tag idle">idle</span></span>
+        <b>已提交步数</b><span id="stStep">0</span>
+        <b>微批进度</b><span id="stMb">-</span>
+        <b>提交权重摘要(sha256前16位)</b><span id="stDigest">-</span>
+        <b>最近一次 loss（整批 MSE）</b><span id="stLoss">-</span>
+        <b>最近错误</b><span id="stErr" class="muted">无</span>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <h2>实际用量（最近一次完整提交的步，按样本行）</h2>
+      <table id="usageTable">
+        <tr><th>指标</th><th>实际用量</th><th>上限</th><th>判定</th></tr>
+        <tr><td>首层输出内存驻留峰值</td><td id="uMem">-</td><td id="uMemB">-</td><td id="uMemJ">-</td></tr>
+        <tr><td>暂存累计写盘量</td><td id="uDisk">-</td><td id="uDiskB">-</td><td id="uDiskJ">-</td></tr>
+        <tr><td>额外重算量</td><td id="uRecomp">-</td><td id="uRecompB">-</td><td id="uRecompJ">-</td></tr>
+        <tr><td>暂存累计读盘量（展示项）</td><td id="uRead">-</td><td colspan="2">—</td></tr>
+      </table>
+      <h2 style="margin-top:14px">微批策略明细</h2>
+      <table id="mbTable"><tr><th>#</th><th>行数</th><th>首层输出策略</th></tr></table>
+      <h2 style="margin-top:14px">提交历史</h2>
+      <table id="histTable">
+        <tr><th>步</th><th>loss</th><th>内存峰值</th><th>写盘</th><th>读盘</th><th>重算</th><th>策略计数(内存/盘/重算)</th></tr>
+      </table>
+    </div>
+  </section>
+</main>
+<script>
+let lastBudget = null;
+const $ = id => document.getElementById(id);
+async function api(url, body) {
+  const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body||{})});
+  return r.json();
+}
+function stratTag(s){ return `<span class="strat-${s}">${s}</span>`; }
+function phaseTag(s){
+  const map = {idle:['idle','idle'], pass_a:['run','Pass A 统计预扫'], pass_b:['run','Pass B 前反向'],
+    pass_c:['run','Pass C 尾扫'], committed:['ok','已提交'], failed:['fail','失败回滚']};
+  const [cls,txt] = map[s] || ['idle', s];
+  return `<span class="tag ${cls}">${txt}</span>`;
+}
+async function refresh() {
+  const s = await (await fetch('/api/status')).json();
+  $('dsInfo').textContent = s.n_samples;
+  $('nInfo').value = s.n_samples;
+  $('dimInfo').textContent = s.n_features;
+  $('stPhase').innerHTML = phaseTag(s.phase) + (s.paused ? ' <span class="tag pause">已暂停</span>' : '');
+  $('stStep').textContent = s.step;
+  $('stMb').textContent = s.mb_total ? `${s.mb_index}/${s.mb_total}（${s.progress||''}）` : '-';
+  $('stDigest').textContent = s.committed_digest;
+  $('stLoss').textContent = s.loss_log.length ? s.loss_log.at(-1).loss.toExponential(4) : '-';
+  $('stErr').textContent = s.last_error || '无';
+  $('stErr').className = s.last_error ? 'err' : 'muted';
+
+  const running = s.running;
+  $('btnStart').disabled = running;
+  $('btnPause').disabled = !running || s.paused;
+  $('btnResume').disabled = !running || !s.paused;
+  $('btnStop').disabled = !running;
+
+  const u = s.last_usage;
+  if (u && lastBudget) {
+    const rows = [['uMem',u.mem_peak_rows,lastBudget.mem_budget],
+                  ['uDisk',u.scratch_write_rows,lastBudget.disk_budget],
+                  ['uRecomp',u.recompute_rows,lastBudget.recompute_budget]];
+    for (const [id,val,bud] of rows) {
+      $(id).textContent = val; $(id+'B').textContent = bud;
+      const j = $(id+'J'); j.textContent = val<=bud ? '✔ 未超' : '✘ 超限';
+      j.className = val<=bud ? 'ok-txt' : 'err';
+    }
+    $('uRead').textContent = u.scratch_read_rows;
+    const mb = $('mbTable');
+    mb.innerHTML = '<tr><th>#</th><th>行数</th><th>首层输出策略</th></tr>' +
+      u.microbatches.map(m=>`<tr><td>${m.index}</td><td>${m.rows}</td><td>${stratTag(m.strategy)}</td></tr>`).join('');
+  }
+  const h = $('histTable');
+  h.innerHTML = '<tr><th>步</th><th>loss</th><th>内存峰值</th><th>写盘</th><th>读盘</th><th>重算</th><th>策略计数(内存/盘/重算)</th></tr>' +
+    s.history.map(r=>`<tr><td>${r.step}</td><td>${r.loss.toExponential(3)}</td><td>${r.mem_peak_rows}</td><td>${r.scratch_write_rows}</td><td>${r.scratch_read_rows}</td><td>${r.recompute_rows}</td><td>${r.strategy_counts.memory}/${r.strategy_counts.disk}/${r.strategy_counts.recompute}</td></tr>`).join('');
+}
+$('btnStart').onclick = async () => {
+  $('formMsg').textContent = '';
+  const body = {
+    mb_size: +$('mb_size').value, lr: +$('lr').value, steps: +$('steps').value,
+    mem_budget: +$('mem_budget').value, disk_budget: +$('disk_budget').value,
+    recompute_budget: +$('recompute_budget').value,
+    fail_next_write: $('fail_write').checked, fail_next_read: $('fail_read').checked,
+  };
+  lastBudget = body;
+  const r = await api('/api/train/start', body);
+  if (!r.ok) $('formMsg').textContent = r.error;
+  $('fail_write').checked = false; $('fail_read').checked = false;
+  refresh();
+};
+$('btnPause').onclick = async () => { await api('/api/train/pause'); refresh(); };
+$('btnResume').onclick = async () => { await api('/api/train/resume'); refresh(); };
+$('btnStop').onclick = async () => { await api('/api/train/stop'); refresh(); };
+$('btnReset').onclick = async () => { await api('/api/reset'); refresh(); };
+$('btnInfer').onclick = async () => {
+  let features = null;
+  const txt = $('inferInput').value.trim();
+  if (txt) {
+    features = txt.split('\n').map(line => line.split(',').map(Number));
+    if (features.flat().some(Number.isNaN)) { $('inferOut').textContent='解析失败：请使用逗号分隔数字'; return; }
+  }
+  const r = await api('/api/infer', features ? {features} : {});
+  if (!r.ok) { $('inferOut').textContent = r.error; return; }
+  $('inferOut').textContent = `使用第 ${r.step_used} 次完整提交的权重与运行统计\n输入:\n${JSON.stringify(r.input)}\n预测:\n${JSON.stringify(r.prediction)}`;
+};
+$('btnRef').onclick = async () => {
+  const r = await api('/api/reference/full_batch', {lr: +$('lr').value});
+  if (!r.ok) { $('refOut').textContent = r.error; return; }
+  $('refOut').textContent = JSON.stringify({loss:r.loss, reference_digest:r.reference_digest,
+    committed_digest:r.committed_digest, 提交态未被修改: r.reference_digest!==r.committed_digest}, null, 2);
+};
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
